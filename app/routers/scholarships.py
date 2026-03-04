@@ -1,39 +1,46 @@
-import sqlite3
+from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Query, HTTPException
-from typing import Optional, List
-
 from app.db import get_conn
-from app.schemas import ScholarshipOut, ScholarshipDetailOut
 
-router = APIRouter(prefix="/scholarships", tags=["scholarships"])
+router = APIRouter(tags=["scholarships"])
+
+ALLOWED_STATUS = {"진행중", "예정", "마감", "정보없음"}
 
 
-@router.get("", response_model=List[ScholarshipOut])
+@router.get("/scholarships")
 def list_scholarships(
-    q: Optional[str] = Query(default=None, description="상품명/기관명 검색"),
-    status: Optional[str] = Query(default=None, description="진행중|예정|마감|정보없음"),
-    limit: int = Query(default=50, ge=1, le=200),
+    q: Optional[str] = Query(default=None, description="검색어"),
+    status: Optional[str] = Query(default=None, description="진행중/예정/마감"),
+    limit: int = Query(default=20, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-):
+) -> Dict[str, Any]:
+
+    where = []
+    params: List[Any] = []
+
+    if q:
+        keyword = f"%{q.strip()}%"
+        where.append("(name LIKE ? OR type LIKE ? OR condition LIKE ? OR grant LIKE ?)")
+        params += [keyword, keyword, keyword, keyword]
+
+    if status:
+        s = status.strip()
+        if s in ALLOWED_STATUS:
+            where.append("status = ?")
+            params.append(s)
+
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+
     conn = get_conn()
     cur = conn.cursor()
 
-    where = []
-    params = []
+    cur.execute(f"SELECT COUNT(*) FROM scholarships{where_sql}", params)
+    total_count = cur.fetchone()[0]
 
-    if q:
-        where.append("(name LIKE ? OR type LIKE ?)")
-        like = f"%{q}%"
-        params.extend([like, like])
-
-    if status:
-        where.append("status = ?")
-        params.append(status)
-
-    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    sql = f"""
-        SELECT id, policy_key, name, type, period, start_date, end_date, status, link,
-               condition, grant, source_uddi, fetched_at
+    cur.execute(
+        f"""
+        SELECT
+            id, name, type, period, start_date, end_date, status, link, condition, grant
         FROM scholarships
         {where_sql}
         ORDER BY
@@ -43,33 +50,70 @@ def list_scholarships(
                 WHEN '마감' THEN 3
                 ELSE 4
             END,
-            end_date DESC,
+            start_date DESC,
             id DESC
-        LIMIT ? OFFSET ?;
-    """
-    params.extend([limit, offset])
+        LIMIT ? OFFSET ?
+        """,
+        params + [limit, offset],
+    )
 
-    cur.execute(sql, params)
     rows = cur.fetchall()
     conn.close()
 
-    return [dict(r) for r in rows]
+    items = [
+        {
+            "id": r[0],
+            "name": r[1],
+            "type": r[2],
+            "period": r[3],
+            "start_date": r[4],
+            "end_date": r[5],
+            "status": r[6],
+            "link": r[7],
+            "condition": r[8],
+            "grant": r[9],
+        }
+        for r in rows
+    ]
+
+    return {
+        "total_count": total_count,
+        "limit": limit,
+        "offset": offset,
+        "items": items,
+    }
 
 
-@router.get("/{scholarship_id}", response_model=ScholarshipDetailOut)
+@router.get("/scholarships/{scholarship_id}")
 def get_scholarship(scholarship_id: int):
+
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("""
-        SELECT id, policy_key, name, type, period, start_date, end_date, status, link,
-               condition, grant, raw_json, source_uddi, fetched_at
+
+    cur.execute(
+        """
+        SELECT id, name, type, period, start_date, end_date, status, link, condition, grant
         FROM scholarships
-        WHERE id = ?;
-    """, (scholarship_id,))
+        WHERE id = ?
+        """,
+        (scholarship_id,),
+    )
+
     row = cur.fetchone()
     conn.close()
 
     if not row:
-        raise HTTPException(status_code=404, detail="not_found")
+        raise HTTPException(status_code=404, detail="Scholarship not found")
 
-    return dict(row)
+    return {
+        "id": row[0],
+        "name": row[1],
+        "type": row[2],
+        "period": row[3],
+        "start_date": row[4],
+        "end_date": row[5],
+        "status": row[6],
+        "link": row[7],
+        "condition": row[8],
+        "grant": row[9],
+    }
